@@ -3,7 +3,7 @@ import yaml
 from smolagents import CodeAgent, DuckDuckGoSearchTool, InferenceClientModel, Tool, tool
 import random
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, TypedDict
 
 
 HF_TOKEN = os.getenv("HF_TOKEN")
@@ -13,7 +13,13 @@ HF_TOKEN = os.getenv("HF_TOKEN")
 # -----------------------
 _dice_re = re.compile(r"^(?P<count>\d+)?d(?P<sides>\d+)(?P<mod>[+-]\d+)?$", re.I)
 
-def _roll_notation(notation: str) -> Dict:
+class RollResult(TypedDict):
+    notation: str
+    rolls: List[int]
+    modifier: int
+    total: int
+
+def _roll_notation(notation: str) -> RollResult:
     """Parse NdM[+/-K] dice notation and roll it.
     Returns {"notation", "rolls", "modifier", "total"}.
     """
@@ -34,22 +40,22 @@ def _roll_notation(notation: str) -> Dict:
         "total": total,
     }
 
+
 # -----------------------
 # Tools
 # -----------------------
 
-class DiceRollTool(Tool):
-    name = "roll_dice"
-    description = (
-        "Roll dice using NdM notation (e.g., '1d20', '2d6+3'). Returns JSON with rolls and total."
-    )
-    inputs = {
-        "notation": {"type": "string", "description": "Dice in NdM[+/-K] format"}
-    }
-    output_type = 'Dict'
+@tool
+def dice_roll_tool(notation: str) -> RollResult:
+    """
+    Roll dice using NdM notation (e.g., '1d20', '2d6+3'). Returns JSON with rolls and total.
 
-    def forward(self, notation: str):
-        return _roll_notation(notation)
+    Args:
+        notation: what kind of dice to roll (e.g., '1d20', '2d6+3') as a string in NdM[+/-K] format
+    
+    """
+    roll_notation =  _roll_notation(notation)
+    return roll_notation
 
 # RoleClassTool
 # -----------------------
@@ -60,13 +66,12 @@ class RoleClassTool(Tool):
         "Choose a class for an RPG team role. If you provide a favorite character, first use a web search to get a short summary and pass it here as character_summary so this tool can infer role/style."
     )
     inputs = {
-        "role": {"type": "string", "description": "Team role: tank|dps|healer|support|controller", "optional": True},
-        "style": {"type": "string", "description": "Optional flavor: western|jrpg|steampunk|dark|whimsical|neutral", "optional": True},
-        "character": {"type": "string", "description": "Name of a fantasy/anime/game character to emulate", "optional": True},
-        "character_summary": {"type": "string", "description": "Short text summary of the character (provide from web search results)", "optional": True},
+        "role": {"type": "string", "description": "Team role: tank|dps|healer|support|controller", "optional": True, "nullable": True},
+        "style": {"type": "string", "description": "Optional flavor: western|jrpg|steampunk|dark|whimsical|neutral", "optional": True, "nullable": True},
+        "character": {"type": "string", "description": "Name of a fantasy/anime/game character to emulate", "optional": True, "nullable": True},
+        "character_summary": {"type": "string", "description": "Short text summary of the character (provide from web search results)", "optional": True, "nullable": True},
     }
-    output_type = 'Dict'
-
+    output_type = "object"
     # Example class table and style override for demonstration; replace with your full data.
     CLASS_TABLE = {
         "tank": [
@@ -158,6 +163,43 @@ class RoleClassTool(Tool):
                         pool.append(item)
         pick = random.choice(pool)
         return {"role": r, "class": pick["class"], "blurb": pick["blurb"], "style": (style or "neutral"), "character": character}
+    
+class StatRollTool(Tool):
+    name = "roll_stats"
+    description = (
+        "Roll core character stats using a chosen method. Default: 4d6 drop lowest for STR, DEX, CON, INT, WIS, CHA."
+    )
+    inputs = {
+        "method": {"type": "string", "description": "'3d6' or '4d6dl' (drop lowest)", "optional": True, "nullable": True},
+        "stats": {"type": "array", "description": "List of stat names to roll", "optional": True, "nullable": True},
+    }
+    output_type = "object"
+
+    DEFAULT_STATS = ["STR", "DEX", "CON", "INT", "WIS", "CHA"]
+
+    def _roll_method(self, method: str) -> Dict:
+        method = (method or "4d6dl").lower()
+        if method == "3d6":
+            dice = [random.randint(1, 6) for _ in range(3)]
+            return {"dice": dice, "kept": dice, "sum": sum(dice), "method": method}
+        elif method == "4d6dl":
+            dice = [random.randint(1, 6) for _ in range(4)]
+            kept = sorted(dice)[1:]  # drop lowest
+            return {"dice": dice, "kept": kept, "sum": sum(kept), "method": method}
+        else:
+            # Fallback: parse generic NdM
+            parsed = _roll_notation(method)
+            return {"dice": parsed["rolls"], "kept": parsed["rolls"], "sum": parsed["total"], "method": method}
+
+    def forward(self, method: Optional[str] = None, stats: Optional[List[str]] = None):
+        names = stats or list(self.DEFAULT_STATS)
+        breakdown = {}
+        totals = {}
+        for name in names:
+            r = self._roll_method(method or "4d6dl")
+            breakdown[name] = {"rolled": r["dice"], "kept": r["kept"]}
+            totals[name] = r["sum"]
+        return {"method": (method or "4d6dl"), "stats": totals, "breakdown": breakdown}
 
 # -----------------------
 # Agent wiring
@@ -166,12 +208,39 @@ class RoleClassTool(Tool):
 with open('prompts.yaml', 'r') as stream:
     prompt_template = yaml.safe_load(stream)
 
+available_tools = [
+    DuckDuckGoSearchTool(),
+    dice_roll_tool,
+    RoleClassTool(),
+    StatRollTool(),
+]
+
 agent = CodeAgent(
-        tools=[DuckDuckGoSearchTool()], 
+        tools=available_tools,
         model=InferenceClientModel(),
-        prompt_templates=prompt_template
+        # prompt_templates=prompt_template,
     )
 
-user_input = input("What type of party would you like to build?\n")
+def main():
+    print("\nRPG Party Planner — type 'exit' to quit.\n")
+    print("Examples: 'Pick a role for my character, I want them to be like Guts from Beserk', 'Roll stats with 4d6dl', 'roll_dice 2d8+1'.")
+    while True:
+        try:
+            user_input = input("You: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye!")
+            break
+        if not user_input:
+            continue
+        if user_input.strip().lower() in {"exit", "quit"}:
+            print("Farewell, adventurer.")
+            break
+        try:
+            result = agent.run(user_input)
+            if result is not None:
+                print(result)
+        except Exception as e:
+            print(f"[Error] {e}")
 
-agent.run(user_input)
+if __name__ == "__main__":
+    main()
