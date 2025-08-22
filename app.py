@@ -1,12 +1,20 @@
 import os
 import yaml
 from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, InferenceClientModel, Tool, tool
+from openinference.instrumentation.smolagents import SmolagentsInstrumentor
+from langfuse import get_client
 import random
 import re
 from typing import Dict, List, Optional, TypedDict
 
-
+# -----------------------
+# Keys
+# -----------------------
 HF_TOKEN = os.getenv("HF_TOKEN")
+
+LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY")
+LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY")
+LANGFUSE_HOST = os.getenv("LANGFUSE_HOST")
 
 # -----------------------
 # Utility: Dice notation
@@ -237,7 +245,17 @@ agent = CodeAgent(
         # prompt_templates=prompt_template,
     )
 
+langfuse = get_client()
+
 def main():
+    # Verify Langfuse connection for logs
+    if langfuse.auth_check():
+        print("Langfuse client is authenticated and ready!")
+    else:
+        print("Authentication failed. Please check your credentials and host.")
+
+    SmolagentsInstrumentor().instrument()
+
     print("\nRPG Party Planner — type 'exit' to quit.\n")
     print("Examples: 'Pick a role for my character, I want them to be like Guts from Beserk', 'Roll stats with 4d6dl', 'roll_dice 2d8+1'.")
     while True:
